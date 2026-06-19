@@ -1,5 +1,8 @@
 """
 Generates SQL using Groq (Llama), given a question + relevant schema.
+Includes a self-correction loop: if the generated SQL fails to execute
+against the real schema (e.g. hallucinated column, wrong dialect function),
+the error is fed back to the model for one corrective retry.
 """
 
 import os
@@ -16,22 +19,20 @@ class SQLGenerator:
         self.client = Groq(api_key=os.getenv("GROQ_API_KEY"))
         self.model_name = model_name
 
-    def _build_prompt(self, question: str, schema: str) -> str:
+    def _build_prompt(self, question: str, schema: str, dialect: str = "sqlite") -> str:
         return f"""You are an expert SQL generator. Given a database schema and a question, output ONLY the SQL query — no explanation, no markdown formatting, no code fences.
 
-### Rules
-- If the question refers to a real-world entity (a customer, employee, department, product, etc.) that has a `name` column in the schema, JOIN to that table and return the name — do not return a raw foreign-key id like customer_id or department_id unless the question explicitly asks for the id.
-- Select only the columns needed to answer the question — avoid SELECT * unless the question asks to "list" or "show" full rows/records.
+### Critical Rules
+- Target SQL dialect: {dialect}. Use only functions valid in this dialect (e.g. SQLite date extraction uses strftime('%Y', col), NOT YEAR(col)).
+- ONLY use table and column names that appear EXACTLY (including case) in the schema below. Do not invent, guess, or assume a column exists.
+- Before writing each column reference, mentally check: does this exact column exist on this exact table in the schema below?
+- JOIN PATH RULE: if the question relates two entities that are not directly connected by a foreign key, you MUST join through every intermediate table needed to connect them. Do not stop at the first join — trace the full foreign-key chain. Example: to get a Track's Artist, you must join Track -> Album -> Artist (via Album.ArtistId), not just Track -> Album.
+- - For "name" of a person, either return FirstName and LastName as separate columns OR concatenate them — both are acceptable; just be consistent and don't omit either piece of information.
+- If the question refers to a real-world entity (a customer, employee, department, artist, etc.) that has a name-like column in the schema, JOIN to that table and return the real name column — but only the column that actually exists for that table.
+- Select only the columns needed to answer the question — avoid SELECT * unless asked to "list" or "show" full rows.
 
 ### Database Schema
 {schema}
-
-### Examples
-Question: How many records are in the users table?
-SQL: SELECT COUNT(*) FROM users;
-
-Question: List the top 5 customers by total order amount.
-SQL: SELECT c.name, SUM(o.amount) AS total FROM customers c JOIN orders o ON c.id = o.customer_id GROUP BY c.name ORDER BY total DESC LIMIT 5;
 
 ### Question
 {question}
@@ -39,9 +40,38 @@ SQL: SELECT c.name, SUM(o.amount) AS total FROM customers c JOIN orders o ON c.i
 ### SQL
 """
 
-    def generate(self, question: str, schema: str, max_retries: int = 2) -> str:
-        prompt = self._build_prompt(question, schema)
+    def _build_correction_prompt(self, question: str, schema: str, dialect: str, failed_sql: str, error: str) -> str:
+        return f"""Your previous SQL query failed to execute. Fix it.
 
+### Database Schema
+{schema}
+
+### Original Question
+{question}
+
+### Target Dialect
+{dialect}
+
+### Your Previous (Failing) SQL
+{failed_sql}
+
+### Execution Error
+{error}
+
+Look closely at the schema above — the error usually means you referenced a column or table that doesn't exist exactly as named, or used a function not supported in {dialect}. Output ONLY the corrected SQL — no explanation, no markdown.
+
+### Corrected SQL
+"""
+
+    def generate(self, question: str, schema: str, dialect: str = "sqlite", max_retries: int = 2) -> str:
+        prompt = self._build_prompt(question, schema, dialect)
+        return self._call_model(prompt, max_retries)
+
+    def generate_with_correction(self, question: str, schema: str, dialect: str, failed_sql: str, error: str, max_retries: int = 2) -> str:
+        prompt = self._build_correction_prompt(question, schema, dialect, failed_sql, error)
+        return self._call_model(prompt, max_retries)
+
+    def _call_model(self, prompt: str, max_retries: int) -> str:
         for attempt in range(max_retries + 1):
             try:
                 response = self.client.chat.completions.create(
@@ -65,3 +95,4 @@ SQL: SELECT c.name, SUM(o.amount) AS total FROM customers c JOIN orders o ON c.i
         if ";" in raw:
             raw = raw[: raw.index(";") + 1]
         return raw.strip()
+    

@@ -99,3 +99,67 @@ def dialect_from_db(db_type: str) -> str:
         "postgresql": "postgres",
     }
     return mapping.get(db_type.lower(), "sqlite")
+
+def enforce_row_limit(sql: str, dialect: str = "sqlite", max_rows: int = 1000) -> str:
+    """
+    Safety net against runaway queries. If the query is a plain SELECT
+    with no LIMIT clause and isn't a single-row aggregate query (COUNT,
+    SUM, AVG with no GROUP BY), inject a LIMIT cap.
+
+    Aggregate-only queries (e.g. SELECT COUNT(*) FROM employees) already
+    return exactly one row, so they're left untouched -- capping them
+    would be pointless and could even truncate legitimate GROUP BY result
+    sets unexpectedly if we weren't careful here.
+    """
+    try:
+        parsed = sqlglot.parse_one(sql, dialect=dialect)
+    except Exception:
+        return sql  # if it doesn't parse, let validate_sql's error handling deal with it
+
+    if not isinstance(parsed, exp.Select):
+        return sql
+
+    has_limit = parsed.args.get("limit") is not None
+    has_group_by = parsed.args.get("group") is not None
+
+    is_pure_aggregate = (
+        not has_group_by
+        and all(
+            isinstance(e, (exp.Count, exp.Sum, exp.Avg, exp.Max, exp.Min))
+            or (isinstance(e, exp.Alias) and isinstance(e.this, (exp.Count, exp.Sum, exp.Avg, exp.Max, exp.Min)))
+            for e in parsed.expressions
+        )
+    )
+
+    if has_limit or is_pure_aggregate:
+        return sql
+
+    parsed.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
+    return parsed.sql(dialect=dialect, pretty=True)
+
+import sqlite3
+
+
+def try_execute_sqlite(sql: str, db_path: str):
+    """
+    Attempts to actually run the SQL against the real database (LIMIT 1,
+    just to validate it executes -- not to fetch real results for the
+    user). Returns (success: bool, error: str | None).
+
+    This is what catches hallucinated columns/tables and wrong-dialect
+    functions BEFORE the SQL is ever returned to the caller -- the gap
+    identified in chinook eval (model inventing columns like 'a.Title'
+    or using YEAR() instead of SQLite's strftime()).
+    """
+    if not db_path:
+        return True, None  # can't dry-run without a real file; skip silently
+
+    try:
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        # Wrap in a subquery LIMIT to avoid pulling real data unnecessarily
+        cur.execute(f"SELECT * FROM ({sql.rstrip(';')}) LIMIT 1")
+        conn.close()
+        return True, None
+    except Exception as e:
+        return False, str(e)
