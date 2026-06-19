@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+.env
+sql_cache.json
+.vscode/
+*.log

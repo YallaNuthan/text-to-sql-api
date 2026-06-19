@@ -1,0 +1,14 @@
+### Health check
+GET http://localhost:8000/health
+
+### Generate SQL
+POST http://localhost:8000/generate-sql
+Content-Type: application/json
+
+{
+  "question": "How many employees work in each department?",
+  "schema": "CREATE TABLE employees (\n  id INT,\n  name TEXT,\n  department_id INT,\n  salary FLOAT\n);\n\nCREATE TABLE departments (\n  id INT,\n  name TEXT,\n  location TEXT\n);",
+  "db_id": "company_db",
+  "db_type": "sqlite",
+  "use_rag": true
+}
